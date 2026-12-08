@@ -12,6 +12,7 @@
             checksums.sha256         one SHA-256 line per file
             data\0025.json           name, genus, types, height, weight, flavour text
             sprites\0025.bin         sprite (animated or static), RGB565
+            sprites\shiny\0025.bin   shiny sprite, same format
             types\types.json         type id -> name, icon files
             types\symbol\13.bin      round type symbol (Gen IX "Champions" set)
             types\badge\13.bin       type name badge (Gen IX "Champions" set)
@@ -50,6 +51,10 @@
     Also use Black/White-style animated sprites above #649 where PokéAPI has
     them. PokéAPI notes those are fan-made (Smogon), not official.
 
+.PARAMETER NoShiny
+    Skip the shiny sprites (smaller, quicker pack; the dongle's shiny
+    features then show the normal sprite).
+
 .PARAMETER MaxSpriteSize
     Largest width/height of a Pokémon sprite in pixels. Default 78 fits the
     left half (80x80) of the 160x80 screen with a 1 px margin. Sprites are
@@ -62,7 +67,13 @@
     Box the type name badges are scaled to fit. Default 76x18.
 
 .PARAMETER RequestDelayMs
-    Pause between network requests (not cache hits), to be polite to PokéAPI.
+    Pause between network requests (not cache hits), to be polite to PokéAPI
+    and GitHub. Cache hits don't wait, so re-runs stay fast.
+
+.PARAMETER MaxRateLimitWaits
+    If a server says "too many requests" (HTTP 429), the script waits and
+    retries the same file, up to this many times in a row, before stopping.
+    Everything already downloaded stays cached, so just run it again later.
 
 .EXAMPLE
     .\tools\Build-DataPack.ps1 -Limit 151
@@ -75,11 +86,13 @@ param(
     [int]$Limit = 0,
     [switch]$Static,
     [switch]$IncludeUnofficialAnimated,
+    [switch]$NoShiny,
     [int]$MaxSpriteSize = 78,
     [int]$TypeSymbolSize = 20,
     [int]$TypeBadgeWidth = 76,
     [int]$TypeBadgeHeight = 18,
-    [int]$RequestDelayMs = 50,
+    [int]$RequestDelayMs = 100,
+    [int]$MaxRateLimitWaits = 5,
     [string]$OutputRoot = (Join-Path (Split-Path -Parent $PSScriptRoot) 'datapack')
 )
 
@@ -188,7 +201,7 @@ foreach ($dir in @($CacheApi, $CacheImg, $SdRoot)) {
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
 }
 if (Test-Path $PackTemp) { Remove-Item -Recurse -Force $PackTemp }
-foreach ($sub in @('data', 'sprites', 'types\symbol', 'types\badge')) {
+foreach ($sub in @('data', 'sprites', 'sprites\shiny', 'types\symbol', 'types\badge')) {
     New-Item -ItemType Directory -Force -Path (Join-Path $PackTemp $sub) | Out-Null
 }
 
@@ -207,6 +220,7 @@ function Save-Url {
     if (Test-Path $missingMarker) { return $false }
 
     $attempt = 0
+    $rateLimitWaits = 0
     while ($true) {
         $attempt++
         try {
@@ -216,6 +230,27 @@ function Save-Url {
                     [IO.File]::WriteAllText($missingMarker, $Url)
                     if ($RequestDelayMs -gt 0) { Start-Sleep -Milliseconds $RequestDelayMs }
                     return $false
+                }
+
+                # Rate limited (GitHub's raw file server can do this to anonymous
+                # downloads): wait as long as the server asks, or back off, then
+                # try the same file again. Doesn't count as a failed attempt.
+                $code = [int]$response.StatusCode
+                if ($code -eq 429 -or $code -eq 403) {
+                    $rateLimitWaits++
+                    if ($rateLimitWaits -gt $MaxRateLimitWaits) {
+                        throw "Still rate limited after $MaxRateLimitWaits waits. Everything downloaded so far is cached: run the script again later and it carries on."
+                    }
+                    $wait = 60 * $rateLimitWaits
+                    $retryAfter = $response.Headers.RetryAfter
+                    if ($null -ne $retryAfter -and $null -ne $retryAfter.Delta) {
+                        # PowerShell unwraps Nullable<TimeSpan>, so no .Value here
+                        $wait = [Math]::Max(5, [int]$retryAfter.Delta.TotalSeconds)
+                    }
+                    Write-Host ("  Rate limited by {0} (HTTP {1}); waiting {2}s..." -f ([Uri]$Url).Host, $code, $wait) -ForegroundColor Yellow
+                    Start-Sleep -Seconds $wait
+                    $attempt--
+                    continue
                 }
                 [void]$response.EnsureSuccessStatusCode()
                 $bytes = $response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
@@ -228,6 +263,7 @@ function Save-Url {
             finally { $response.Dispose() }
         }
         catch {
+            if ($rateLimitWaits -gt $MaxRateLimitWaits) { throw }
             if ($attempt -ge 3) { throw "Failed to download $Url : $($_.Exception.Message)" }
             Start-Sleep -Seconds (2 * $attempt)
         }
@@ -470,6 +506,33 @@ function Convert-ImageUrl {
     }
 }
 
+# One Pokémon sprite, normal or shiny: Black/White animated if allowed and
+# available, otherwise the static front sprite. Returns the size info or $null.
+function Convert-PokemonSprite {
+    param($Pokemon, [int]$Id, [string]$Num, [ValidateSet('default', 'shiny')][string]$Variant)
+
+    $field   = "front_$Variant"
+    $tag     = $(if ($Variant -eq 'shiny') { 'shiny-' } else { '' })
+    $binPath = $(if ($Variant -eq 'shiny') { Join-Path $PackTemp "sprites\shiny\$Num.bin" } else { Join-Path $PackTemp "sprites\$Num.bin" })
+
+    $size = $null
+    if (-not $Static -and ($Id -le $LastOfficialBW -or $IncludeUnofficialAnimated)) {
+        $animatedUrl = Get-JsonPath $Pokemon @('sprites', 'versions', 'generation-v', 'black-white', 'animated', $field)
+        if ($animatedUrl) {
+            $size = Convert-ImageUrl -Url $animatedUrl -CacheName "bw-anim-$tag$Num.gif" -BinPath $binPath `
+                                     -MaxWidth $MaxSpriteSize -MaxHeight $MaxSpriteSize
+        }
+    }
+    if (-not $size) {
+        $staticUrl = Get-JsonPath $Pokemon @('sprites', $field)
+        if ($staticUrl) {
+            $size = Convert-ImageUrl -Url $staticUrl -CacheName "static-$tag$Num.png" -BinPath $binPath `
+                                     -MaxWidth $MaxSpriteSize -MaxHeight $MaxSpriteSize
+        }
+    }
+    return $size
+}
+
 # ---------------------------------------------------------------------------
 # Build
 # ---------------------------------------------------------------------------
@@ -518,7 +581,9 @@ Write-Host ("  {0} types with icons" -f $typeIndex.Count)
 
 # ---- Pokémon ----------------------------------------------------------------
 $missingSprites = New-Object System.Collections.Generic.List[int]
+$missingShiny   = New-Object System.Collections.Generic.List[int]
 $animatedCount = 0
+$shinyCount = 0
 
 for ($id = 1; $id -le $total; $id++) {
     $num = '{0:D4}' -f $id
@@ -534,27 +599,10 @@ for ($id = 1; $id -le $total; $id++) {
     $typeNames = @($sortedTypes | ForEach-Object { $_.type.name })
     $typeIds   = @($sortedTypes | ForEach-Object { Get-IdFromUrl $_.type.url })
 
-    # Sprite: animated Black/White if allowed, else the static default
-    $binPath   = Join-Path $PackTemp "sprites\$num.bin"
-    $spriteRel = $null
-    $size      = $null
-
-    $animatedUrl = $null
-    if (-not $Static -and ($id -le $LastOfficialBW -or $IncludeUnofficialAnimated)) {
-        $animatedUrl = Get-JsonPath $pokemon @('sprites', 'versions', 'generation-v', 'black-white', 'animated', 'front_default')
-    }
-    if ($animatedUrl) {
-        $size = Convert-ImageUrl -Url $animatedUrl -CacheName "bw-anim-$num.gif" -BinPath $binPath `
-                                 -MaxWidth $MaxSpriteSize -MaxHeight $MaxSpriteSize
-    }
-    if (-not $size) {
-        $staticUrl = Get-JsonPath $pokemon @('sprites', 'front_default')
-        if ($staticUrl) {
-            $size = Convert-ImageUrl -Url $staticUrl -CacheName "static-$num.png" -BinPath $binPath `
-                                     -MaxWidth $MaxSpriteSize -MaxHeight $MaxSpriteSize
-        }
-    }
+    # Sprites: animated Black/White if allowed, else the static one
+    $spriteRel  = $null
     $frameCount = 0
+    $size = Convert-PokemonSprite -Pokemon $pokemon -Id $id -Num $num -Variant 'default'
     if ($size) {
         $spriteRel  = "sprites/$num.bin"
         $frameCount = $size.Frames
@@ -562,6 +610,18 @@ for ($id = 1; $id -le $total; $id++) {
     }
     else {
         $missingSprites.Add($id)
+    }
+
+    $shinyRel = $null
+    if (-not $NoShiny) {
+        $shinySize = Convert-PokemonSprite -Pokemon $pokemon -Id $id -Num $num -Variant 'shiny'
+        if ($shinySize) {
+            $shinyRel = "sprites/shiny/$num.bin"
+            $shinyCount++
+        }
+        else {
+            $missingShiny.Add($id)
+        }
     }
 
     $entry = [ordered]@{
@@ -575,6 +635,7 @@ for ($id = 1; $id -le $total; $id++) {
         flavor    = Clean-FlavourText (Get-English $species.flavor_text_entries 'flavor_text')
         sprite    = $spriteRel
         frames    = $frameCount
+        sprite_shiny = $shinyRel
     }
     $json = $entry | ConvertTo-Json -Compress -Depth 4
     [IO.File]::WriteAllText((Join-Path $PackTemp "data\$num.json"), $json, $Utf8NoBom)
@@ -600,6 +661,7 @@ $manifest = [ordered]@{
     species_count   = $speciesCount   # PokéAPI total at build time; firmware compares this for "update available"
     count           = $total
     animated        = $animatedCount
+    shiny           = $shinyCount
     pack_hash       = $packHash
     sprites         = $(if ($Static) { 'static front_default' } else { 'generation-v black-white animated, else static front_default' })
     type_icons      = $TypeIconSet
@@ -618,9 +680,12 @@ Move-Item $PackTemp $PackFinal
 
 $elapsed = (Get-Date) - $started
 $packSize = (Get-ChildItem -Path $PackFinal -Recurse -File | Measure-Object -Property Length -Sum).Sum
-Write-Host ("Done: {0} Pokémon ({1} animated) in {2:mm\:ss}, {3:N1} MB." -f $total, $animatedCount, $elapsed, ($packSize / 1MB)) -ForegroundColor Green
+Write-Host ("Done: {0} Pokémon ({1} animated, {2} shiny) in {3:mm\:ss}, {4:N1} MB." -f $total, $animatedCount, $shinyCount, $elapsed, ($packSize / 1MB)) -ForegroundColor Green
 if ($missingSprites.Count -gt 0) {
     Write-Host ("No sprite for: {0}" -f ($missingSprites -join ', ')) -ForegroundColor Yellow
+}
+if ($missingShiny.Count -gt 0) {
+    Write-Host ("No shiny sprite for: {0}" -f ($missingShiny -join ', ')) -ForegroundColor Yellow
 }
 Write-Host "Copy the contents of $SdRoot to the root of the SD card."
 
