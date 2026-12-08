@@ -1,4 +1,11 @@
-﻿<#
+﻿# tdongle-pokedex - data pack builder
+# Copyright (C) 2026 Verdancy-Rin
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Licensed under the GNU GPL v3 or later; see the LICENSE file. The Pokémon
+# data and artwork this script downloads are (c) Nintendo, Game Freak and
+# The Pokémon Company, and are not covered by this licence.
+
+<#
 .SYNOPSIS
     Builds the tdongle-pokedex SD card data pack from PokéAPI.
 

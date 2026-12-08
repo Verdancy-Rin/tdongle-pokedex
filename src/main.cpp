@@ -1,4 +1,16 @@
-// tdongle-pokedex — Pokédex on a LilyGo T-Dongle-S3 Plus
+// tdongle-pokedex - Pokédex firmware for the LilyGo T-Dongle-S3 Plus
+// Copyright (C) 2026 Verdancy-Rin
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by the Free
+// Software Foundation, either version 3 of the License, or (at your option)
+// any later version. It is distributed WITHOUT ANY WARRANTY; see the LICENSE
+// file for details.
+//
+// Pokémon and all related names and artwork are trademarks and (c) of
+// Nintendo, Game Freak and The Pokémon Company. They are not part of this
+// program or covered by its licence.
 //
 // One button, the same three gestures everywhere:
 //   press         next (menu item / Pokémon / new random / reveal / setting)
@@ -26,7 +38,10 @@
 #include <algorithm>
 #include <time.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
 #include <Preferences.h>
+#include "esp_sntp.h"
 #include <TFT_eSPI.h>
 #include <OneButton.h>
 #include <SD_MMC.h>
@@ -62,9 +77,20 @@ constexpr uint8_t PIN_SD_D3  = 18;
 
 constexpr uint8_t LED_BRIGHTNESS = 6;      // APA102 global brightness, 0-31
 
+// ---- Sleep ------------------------------------------------------------------
+constexpr uint32_t DIM_AFTER_MS     = 2 * 60 * 1000UL;    // no presses for 2 min: dim
+constexpr uint32_t OFF_AFTER_MS     = 10 * 60 * 1000UL;   // 10 min: screen + LED off
+constexpr uint8_t  BACKLIGHT_FULL   = 255;
+constexpr uint8_t  BACKLIGHT_DIM    = 40;                 // out of 255
+constexpr uint8_t  LED_BRIGHTNESS_DIM = 1;                // APA102 brightness when dimmed
+constexpr uint8_t  BACKLIGHT_CHANNEL = 0;                 // LEDC (PWM) channel for the backlight
+
 // ---- Time ------------------------------------------------------------------
 constexpr const char *TZ_INFO        = "GMT0BST,M3.5.0/1,M10.5.0";   // UK time, so the day flips at local midnight
 constexpr uint32_t    WIFI_TIMEOUT_MS = 30000;
+constexpr int         RESYNC_HOUR     = 4;                   // quiet daily clock re-sync at 04:xx
+constexpr uint32_t    RETRY_AFTER_MS  = 60 * 60 * 1000UL;    // after a failed start-up, try again hourly
+constexpr const char *SPECIES_COUNT_URL = "https://pokeapi.co/api/v2/pokemon-species?limit=1";
 
 // ---- Button timing ---------------------------------------------------------
 constexpr int      CLICK_MS     = 250;     // max gap for a double press (single press waits this long)
@@ -104,7 +130,7 @@ struct OddsOption {
 
 const OddsOption ODDS[] = {
     {32,   "about once a month"},
-    {90,   "about once a season"},
+    {90,   "once a season (default)"},
     {128,  "every 4 months or so"},
     {512,  "about once a year"},
     {4096, "game odds: very rare"},
@@ -132,6 +158,11 @@ const TypeColour TYPE_COLOURS[] = {
 // button) to an output on this board. See the Project's toolchain notes.
 uint8_t ledBaseR = 0, ledBaseG = 0, ledBaseB = 0;   // colour the shiny twinkle fades from
 
+enum class SleepState { Awake, Dim, Off };
+SleepState sleepState = SleepState::Awake;
+
+bool ledAllowed();   // the LED setting (defined further down, with the screen state)
+
 void apa102SendByte(uint8_t b) {
     for (int bit = 7; bit >= 0; bit--) {
         digitalWrite(PIN_LED_DATA, (b >> bit) & 1);
@@ -141,8 +172,10 @@ void apa102SendByte(uint8_t b) {
 }
 
 void setLed(uint8_t r, uint8_t g, uint8_t b) {
+    if (sleepState == SleepState::Off || !ledAllowed()) r = g = b = 0;   // asleep or LED turned off
+    uint8_t level = sleepState == SleepState::Dim ? LED_BRIGHTNESS_DIM : LED_BRIGHTNESS;
     for (int i = 0; i < 4; i++) apa102SendByte(0x00);   // start frame
-    apa102SendByte(0xE0 | (LED_BRIGHTNESS & 0x1F));      // header + brightness
+    apa102SendByte(0xE0 | (level & 0x1F));               // header + brightness
     apa102SendByte(b);                                   // colour order: B, G, R
     apa102SendByte(g);
     apa102SendByte(r);
@@ -291,8 +324,11 @@ int      genusMaxOffset = 0;      // 0 = fits, no scrolling
 int      genusDir = 1;
 uint32_t genusNextMoveAt = 0;
 
-// Who's That Pokémon? starburst background (full screen, built at boot, PSRAM)
-uint16_t *quizBg = nullptr;
+// Full-screen backgrounds, built with maths at boot into PSRAM
+uint16_t *quizBg  = nullptr;   // Who's That Pokémon?: starburst
+uint16_t *dexBg   = nullptr;   // National Dex + Random: Pokédex screen in a red casing
+uint16_t *dayBg   = nullptr;   // Pokémon of the Day: sunrise
+uint16_t *shinyBg = nullptr;   // Shiny Dex: night sky
 
 // Pokémon of the Day
 int      dayKeyShown = 0;
@@ -302,13 +338,37 @@ uint32_t dayCheckedAt = 0;
 int shinyIndex = 0;
 
 // Settings
-int oddsIndex = ODDS_DEFAULT;     // saved value
-int settingsOddsIndex = 0;        // value being edited
+int  oddsIndex = ODDS_DEFAULT;    // saved value
+int  settingsOddsIndex = 0;       // value being edited
+bool ledOn = true;                // saved value
+bool settingsLedOn = true;        // value being edited (previewed live on the Settings screen)
+int  settingsRow = 0;             // 0 = shiny odds, 1 = LED
+constexpr int SETTINGS_ROWS = 2;
 
 // Wi-Fi / clock
 enum class WifiState { Off, Connecting, Done, Failed };
 WifiState wifiState = WifiState::Off;
 uint32_t  wifiStartedAt = 0;
+volatile bool sntpSynced = false;   // set by the SNTP callback when the time arrives
+int       lastSyncKey = 0;          // YYYYMMDD of the last successful sync
+uint32_t  resyncCheckedAt = 0;
+
+// "Update available": PokéAPI's species count vs the one the pack was built with
+int  packSpeciesCount = 0;
+volatile int latestSpeciesCount = 0;
+volatile bool updateCheckRunning = false;
+bool updateCheckDone = false;       // done for this Wi-Fi session
+bool updateAvailable = false;
+
+// National Dex: remember where you were (saved to flash a few seconds after you stop)
+int      dexLastId = 1;
+bool     dexDirty = false;
+uint32_t dexChangedAt = 0;
+constexpr uint32_t DEX_SAVE_DELAY_MS = 5000;
+
+// Sleep
+uint32_t lastActivityAt = 0;
+bool     swallowPress = false;      // the press that wakes the screen does nothing else
 
 // ---- Main menu ---------------------------------------------------------------
 enum class MenuId { NationalDex, Random, Quiz, OfTheDay, ShinyDex, Settings };
@@ -331,14 +391,14 @@ const MenuItem MENU[] = {
 constexpr int MENU_COUNT = sizeof(MENU) / sizeof(MENU[0]);
 
 // ---- Hold options ------------------------------------------------------------
-enum class Action { Open, Details, JumpGen, Home, Back, Save, Exit, Cancel };
+enum class Action { Open, Details, JumpGen, First, Home, Back, Save, Exit, Cancel };
 
 struct HoldOption {
     Action action;
     char   label[20];
 };
 
-HoldOption holdOptions[5];
+HoldOption holdOptions[6];
 int        holdCount = 0;
 int        holdIndex = -1;
 bool       holdActive = false;
@@ -347,6 +407,8 @@ int        holdProgressPx = 0;
 
 // Forward declarations
 void redrawScreen();
+void panelText(const char *text, int x, int y, int font, uint16_t colour, uint8_t datum);
+uint16_t numberColourFor(Screen owner);
 void drawSpriteArea();
 void drawMenu();
 
@@ -404,8 +466,14 @@ int todaysKey() {
     return (t.tm_year + 1900) * 10000 + (t.tm_mon + 1) * 100 + t.tm_mday;
 }
 
+void onTimeSynced(struct timeval *) {
+    sntpSynced = true;
+}
+
 void startWifi() {
     if (!wifiConfigured()) return;
+    sntpSynced = false;
+    updateCheckDone = false;
     WiFi.mode(WIFI_STA);
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
     configTzTime(TZ_INFO, "pool.ntp.org", "time.google.com");
@@ -419,17 +487,73 @@ void stopWifi() {
     WiFi.mode(WIFI_OFF);
 }
 
-// Called from loop(): once the clock is set, Wi-Fi goes off again.
+// Runs in the background (its own task) so the screen keeps animating: asks
+// PokéAPI how many species there are, to spot when the pack is out of date.
+// Only reads one public number; certificate checking is skipped to keep it
+// small, which is fine for this.
+void updateCheckTask(void *) {
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    http.setTimeout(8000);
+    if (http.begin(client, SPECIES_COUNT_URL)) {
+        if (http.GET() == 200) {
+            JsonDocument doc;
+            String body = http.getString();
+            if (!deserializeJson(doc, body.c_str())) latestSpeciesCount = doc["count"] | 0;
+        }
+        http.end();
+    }
+    updateCheckRunning = false;
+    vTaskDelete(nullptr);
+}
+
+void finishWifi(WifiState result) {
+    stopWifi();
+    wifiState = result;
+    if (latestSpeciesCount > 0 && packSpeciesCount > 0) {
+        updateAvailable = latestSpeciesCount > packSpeciesCount;
+        Serial.printf("Update check: PokeAPI has %d species, pack has %d%s\n", latestSpeciesCount,
+                      packSpeciesCount, updateAvailable ? " - update available" : "");
+    }
+}
+
+// Called from loop(): once the clock is set (and the update check is done),
+// Wi-Fi goes off again.
 void serviceWifi() {
     if (wifiState != WifiState::Connecting) return;
-    if (timeValid()) {
-        stopWifi();
-        wifiState = WifiState::Done;
-        Serial.printf("Wi-Fi: got the date (%d), Wi-Fi off\n", todaysKey());
+
+    if (sntpSynced && timeValid()) {
+        if (!updateCheckDone && !updateCheckRunning) {
+            updateCheckRunning = true;
+            updateCheckDone = true;
+            xTaskCreate(updateCheckTask, "updateCheck", 12288, nullptr, 1, nullptr);
+            return;
+        }
+        if (updateCheckRunning && millis() - wifiStartedAt < WIFI_TIMEOUT_MS + 15000) return;
+        lastSyncKey = todaysKey();
+        finishWifi(WifiState::Done);
+        Serial.printf("Wi-Fi: got the date (%d), Wi-Fi off\n", lastSyncKey);
     } else if (millis() - wifiStartedAt > WIFI_TIMEOUT_MS) {
-        stopWifi();
-        wifiState = WifiState::Failed;
+        finishWifi(timeValid() ? WifiState::Done : WifiState::Failed);   // a failed re-sync keeps the old time
         Serial.println("Wi-Fi: timed out");
+    }
+}
+
+// Called from loop() about once a minute: re-sync the clock each night at
+// RESYNC_HOUR, and keep retrying hourly if start-up couldn't get the date.
+void maybeResync() {
+    if (!wifiConfigured() || wifiState == WifiState::Connecting || updateCheckRunning) return;
+    if (!timeValid()) {
+        if (wifiState == WifiState::Failed && millis() - wifiStartedAt > RETRY_AFTER_MS) startWifi();
+        return;
+    }
+    time_t now = time(nullptr);
+    struct tm t;
+    localtime_r(&now, &t);
+    if (t.tm_hour == RESYNC_HOUR && lastSyncKey != todaysKey()) {
+        Serial.println("Wi-Fi: nightly clock re-sync");
+        startWifi();
     }
 }
 
@@ -451,26 +575,40 @@ const char *clockStatusText() {
 }
 
 uint16_t clockIconDrawn = 0xFFFF;
+bool     updateDotDrawn = false;
 
-void drawClockIcon() {
+// Draws onto g: the screen itself, or the menu's off-screen canvas.
+// clearBehind paints a black box first (only needed when drawing straight
+// onto the screen without redrawing everything).
+void drawClockIcon(TFT_eSPI &g, bool clearBehind) {
     uint16_t c = clockStatusColour();
     const int x = SCREEN_W - 12, base = 10;
-    tft.fillRect(x - 1, 0, 13, 12, BG);
+    if (clearBehind) g.fillRect(x - 1, 0, 13, 12, BG);
     for (int i = 0; i < 3; i++) {
         int h = 3 + i * 3;
-        tft.fillRect(x + i * 4, base - h, 3, h, c);
+        g.fillRect(x + i * 4, base - h, 3, h, c);
     }
+    // Gold dot: PokéAPI has more Pokémon than the data pack - re-run the script
+    if (updateAvailable) g.fillCircle(x - 6, 5, 2, GOLD);
     clockIconDrawn = c;
+    updateDotDrawn = updateAvailable;
 }
 
 // ---- Settings + Shiny Dex storage ---------------------------------------------------
 void loadSettings() {
     int saved = prefs.getUChar("odds", ODDS_DEFAULT);
     oddsIndex = (saved >= 0 && saved < ODDS_COUNT) ? saved : ODDS_DEFAULT;
+    dexLastId = prefs.getUShort("dexLast", 1);
+    ledOn = prefs.getUChar("led", 1) != 0;   // checked against the pack size once it's open
 }
 
 void saveSettings() {
     prefs.putUChar("odds", (uint8_t)oddsIndex);
+    prefs.putUChar("led", ledOn ? 1 : 0);
+}
+
+bool ledAllowed() {
+    return screen == Screen::Settings ? settingsLedOn : ledOn;
 }
 
 // Backup copy on the SD card, outside /pokedex so rebuilding the pack can't touch it.
@@ -692,6 +830,103 @@ void buildQuizBackground() {
     }
 }
 
+// Helpers for the other backgrounds
+uint16_t *allocScreen() {
+    return (uint16_t *)ps_malloc(SCREEN_W * SCREEN_H * sizeof(uint16_t));
+}
+
+struct Rgb { float r, g, b; };
+
+Rgb mixRgb(Rgb a, Rgb b, float t) {
+    t = std::max(0.0f, std::min(1.0f, t));
+    return {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t};
+}
+
+uint16_t rgb565(Rgb c) {
+    return tft.color565((uint8_t)c.r, (uint8_t)c.g, (uint8_t)c.b);
+}
+
+// National Dex / Random: a teal grid "screen" for the sprite, set in a
+// Pokédex-red casing with faint diagonal stripes behind the text. The grid
+// itself is redrawn every frame in drawSpriteArea() so it can scroll.
+constexpr int DEX_SCREEN_MIN = 3, DEX_SCREEN_MAX = 76;   // the teal screen, inclusive
+constexpr int DEX_GRID       = 8;                         // grid spacing, px
+constexpr uint32_t DEX_GRID_STEP_MS = 90;                 // scroll speed: 1 px per step
+uint16_t dexScreenColour = 0, dexGridColour = 0;
+int      dexGridOffset = 0;
+uint32_t dexGridMovedAt = 0;
+
+void buildDexBackground() {
+    dexBg = allocScreen();
+    if (!dexBg) return;
+    const uint16_t casing  = tft.color565(225, 12, 40);   // close to the classic Pokédex red
+    const uint16_t stripe  = tft.color565(245, 50, 70);
+    dexScreenColour        = tft.color565(20, 60, 62);
+    dexGridColour          = tft.color565(32, 84, 86);
+    for (int y = 0; y < SCREEN_H; y++) {
+        for (int x = 0; x < SCREEN_W; x++) {
+            uint16_t c;
+            bool inScreen = x >= DEX_SCREEN_MIN && x <= DEX_SCREEN_MAX &&
+                            y >= DEX_SCREEN_MIN && y <= DEX_SCREEN_MAX;
+            if (!inScreen)                                 c = ((x + y) % 7) ? casing : stripe;
+            else if (x % DEX_GRID == 0 || y % DEX_GRID == 0) c = dexGridColour;
+            else                                           c = dexScreenColour;
+            dexBg[y * SCREEN_W + x] = c;
+        }
+    }
+}
+
+// Pokémon of the Day: a dawn sky (blue -> pink -> orange) with a glowing sun
+// behind the sprite.
+void buildDayBackground() {
+    dayBg = allocScreen();
+    if (!dayBg) return;
+    const Rgb top = {40, 50, 120}, mid = {235, 120, 110}, bottom = {255, 190, 90};
+    const Rgb sun = {255, 240, 190};
+    for (int y = 0; y < SCREEN_H; y++) {
+        float t = y / (float)(SCREEN_H - 1);
+        Rgb sky = t < 0.6f ? mixRgb(top, mid, t / 0.6f) : mixRgb(mid, bottom, (t - 0.6f) / 0.4f);
+        for (int x = 0; x < SCREEN_W; x++) {
+            Rgb c = sky;
+            float r = sqrtf((x - 40.0f) * (x - 40.0f) + (y - 46.0f) * (y - 46.0f));
+            if (r < 26) c = mixRgb(sun, sky, (r - 18) / 8);
+            dayBg[y * SCREEN_W + x] = rgb565(c);
+        }
+    }
+}
+
+// Shiny Dex: a deep blue-to-purple night sky with fixed scattered stars.
+void buildShinyBackground() {
+    shinyBg = allocScreen();
+    if (!shinyBg) return;
+    const Rgb a = {14, 14, 48}, b = {60, 20, 80};
+    for (int y = 0; y < SCREEN_H; y++) {
+        for (int x = 0; x < SCREEN_W; x++) {
+            float t = (x / (float)(SCREEN_W - 1)) * 0.5f + (y / (float)(SCREEN_H - 1)) * 0.5f;
+            shinyBg[y * SCREEN_W + x] = rgb565(mixRgb(a, b, t));
+        }
+    }
+    uint32_t seed = 7;   // fixed: the same sky every time
+    auto rnd = [&seed]() {
+        seed = seed * 1664525u + 1013904223u;
+        return seed >> 8;
+    };
+    const uint16_t white = TFT_WHITE, gold = tft.color565(255, 215, 120);
+    const uint16_t dim = tft.color565(140, 140, 190), glow = tft.color565(180, 180, 220);
+    for (int i = 0; i < 55; i++) {
+        int x = rnd() % SCREEN_W, y = rnd() % SCREEN_H;
+        int brightness = rnd() % 100;
+        uint16_t c = brightness > 75 ? white : (brightness > 45 ? gold : dim);
+        shinyBg[y * SCREEN_W + x] = c;
+        if (brightness > 90) {   // a few bigger stars get a little cross
+            if (x > 0)            shinyBg[y * SCREEN_W + x - 1] = glow;
+            if (x < SCREEN_W - 1) shinyBg[y * SCREEN_W + x + 1] = glow;
+            if (y > 0)            shinyBg[(y - 1) * SCREEN_W + x] = glow;
+            if (y < SCREEN_H - 1) shinyBg[(y + 1) * SCREEN_W + x] = glow;
+        }
+    }
+}
+
 // ---- Drawing: shared pieces -------------------------------------------------
 void showMessage(const char *line1, const char *line2 = nullptr) {
     tft.fillScreen(BG);
@@ -699,6 +934,29 @@ void showMessage(const char *line1, const char *line2 = nullptr) {
     tft.setTextDatum(MC_DATUM);
     tft.drawString(line1, SCREEN_W / 2, line2 ? 30 : 40, 2);
     if (line2) tft.drawString(line2, SCREEN_W / 2, 52, 1);
+}
+
+// The full-screen background for the current screen, or nullptr for plain black.
+// The details page uses the background of the page it was opened from.
+Screen backgroundOwner() {
+    return screen == Screen::Details ? detailsFrom : screen;
+}
+
+const uint16_t *currentBackground() {
+    switch (backgroundOwner()) {
+        case Screen::Quiz:     return quizBg;
+        case Screen::Dex:      return dexBg;
+        case Screen::Day:      return dayBg;
+        case Screen::ShinyDex: return shinyBg;
+        default:               return nullptr;
+    }
+}
+
+// Paints the background (or black) over the whole screen.
+void drawBackground() {
+    const uint16_t *bg = currentBackground();
+    if (bg) tft.pushImage(0, 0, SCREEN_W, SCREEN_H, (uint16_t *)bg);
+    else    tft.fillScreen(BG);
 }
 
 // Height of the sprite area on the current screen (details page leaves room
@@ -750,13 +1008,27 @@ void drawSpriteArea() {
     const int areaH = spriteAreaHeight();
     const bool quiz = (screen == Screen::Quiz);
     const bool silhouette = quiz && !quizRevealed;
-    if (quiz && quizBg) {
+    const uint16_t *bgImage = currentBackground();
+    if (bgImage) {
         for (int y = 0; y < areaH; y++) {
-            memcpy(spriteBuffer + y * SPRITE_W, quizBg + y * SCREEN_W, SPRITE_W * sizeof(uint16_t));
+            memcpy(spriteBuffer + y * SPRITE_W, bgImage + y * SCREEN_W, SPRITE_W * sizeof(uint16_t));
         }
     } else {
         const uint16_t bg = quiz ? QUIZ_FALLBACK_BG : BG;
         for (int i = 0; i < SPRITE_W * areaH; i++) spriteBuffer[i] = bg;
+    }
+
+    // National Dex / Random: the grid scrolls diagonally (down and to the right)
+    if (bgImage && backgroundOwner() == Screen::Dex) {
+        const int yMax = std::min(DEX_SCREEN_MAX, areaH - 1);
+        for (int y = DEX_SCREEN_MIN; y <= yMax; y++) {
+            bool rowLine = ((y - dexGridOffset + DEX_GRID * 100) % DEX_GRID) == 0;
+            uint16_t *row = spriteBuffer + y * SPRITE_W;
+            for (int x = DEX_SCREEN_MIN; x <= DEX_SCREEN_MAX; x++) {
+                bool colLine = ((x - dexGridOffset + DEX_GRID * 100) % DEX_GRID) == 0;
+                row[x] = (rowLine || colLine) ? dexGridColour : dexScreenColour;
+            }
+        }
     }
 
     if (sprite.data) {
@@ -781,25 +1053,21 @@ void drawSpriteArea() {
 }
 
 void drawName(const char *name, int y) {
-    tft.setTextDatum(TL_DATUM);
-    tft.setTextColor(TFT_WHITE, BG);
     int font = tft.textWidth(name, 2) <= PANEL_W ? 2 : 1;
-    tft.drawString(name, PANEL_X, font == 2 ? y : y + 4, font);
+    panelText(name, PANEL_X, font == 2 ? y : y + 4, font, TFT_WHITE, TL_DATUM);
 }
 
-void drawNumber(int id, int x = PANEL_X) {
+// Dex number: dark grey on black, a lighter shade on picture backgrounds.
+void drawNumber(int id, int x = PANEL_X, uint16_t colour = 0) {
     char number[8];
     snprintf(number, sizeof(number), "#%03d", id);
-    tft.setTextDatum(TL_DATUM);
-    tft.setTextColor(TFT_DARKGREY, BG);
-    tft.drawString(number, x, 4, 1);
+    if (colour == 0) colour = currentBackground() ? TFT_LIGHTGREY : TFT_DARKGREY;
+    panelText(number, x, 4, 1, colour, TL_DATUM);
 }
 
 // "SHINY" label in gold, used next to the dex number.
 void drawShinyTag(int x, int y) {
-    tft.setTextDatum(TL_DATUM);
-    tft.setTextColor(GOLD, BG);
-    tft.drawString("SHINY", x, y, 1);
+    panelText("SHINY", x, y, 1, GOLD, TL_DATUM);
 }
 
 void drawTypeBadge(int index, int y) {
@@ -817,18 +1085,30 @@ void drawTypeBadge(int index, int y) {
 }
 
 void drawHint(const char *text) {
-    tft.setTextDatum(BC_DATUM);
-    tft.setTextColor(TFT_DARKGREY, BG);
-    tft.drawString(text, SCREEN_W / 2, SCREEN_H - 1, 1);
+    panelText(text, SCREEN_W / 2, SCREEN_H - 1, 1,
+              currentBackground() ? TFT_LIGHTGREY : TFT_DARKGREY, BC_DATUM);
 }
 
 // Text drawn straight onto a picture: transparent background, 1 px shadow.
-void drawShadowText(const char *text, int x, int y, int font, uint16_t colour = TFT_WHITE) {
-    tft.setTextDatum(TL_DATUM);
+void drawShadowText(const char *text, int x, int y, int font, uint16_t colour = TFT_WHITE,
+                    uint8_t datum = TL_DATUM) {
+    tft.setTextDatum(datum);
     tft.setTextColor(TFT_BLACK);   // one colour = no background box
     tft.drawString(text, x + 1, y + 1, font);
     tft.setTextColor(colour);
     tft.drawString(text, x, y, font);
+}
+
+// Text for any screen: shadowed if the screen has a picture background,
+// otherwise plain on black.
+void panelText(const char *text, int x, int y, int font, uint16_t colour, uint8_t datum = TL_DATUM) {
+    if (currentBackground()) {
+        drawShadowText(text, x, y, font, colour, datum);
+    } else {
+        tft.setTextDatum(datum);
+        tft.setTextColor(colour, BG);
+        tft.drawString(text, x, y, font);
+    }
 }
 
 // Full-screen moment when a new shiny is found.
@@ -848,16 +1128,70 @@ void celebrateShiny() {
 }
 
 // ---- Drawing: menu --------------------------------------------------------------
-void drawFourPointStar(int cx, int cy, int r, uint16_t c) {
-    int w = std::max(2, r / 4);
-    tft.fillTriangle(cx, cy - r, cx - w, cy, cx + w, cy, c);
-    tft.fillTriangle(cx, cy + r, cx - w, cy, cx + w, cy, c);
-    tft.fillTriangle(cx - r, cy, cx, cy - w, cx, cy + w, c);
-    tft.fillTriangle(cx + r, cy, cx, cy - w, cx, cy + w, c);
+// ---- Menu background ------------------------------------------------------------
+// Dark "home" screen: soft diagonal stripes that drift slowly, plus a glow
+// behind the icon tinted in the current item's colour. The whole menu is drawn
+// into an off-screen canvas and sent to the display in one go, so the moving
+// stripes never flicker.
+TFT_eSprite menuCanvas(&tft);
+constexpr int      MENU_GLOW_X = 26, MENU_GLOW_Y = 28, MENU_GLOW_R = 30;
+constexpr int      MENU_STRIPE_PERIOD = 20;          // in (x + y) pixels
+constexpr uint32_t MENU_STRIPE_STEP_MS = 100;        // drift speed: 1 px per step
+int      menuStripeOffset = 0;
+uint32_t menuStripeMovedAt = 0;
+uint8_t  menuGlow[SCREEN_W * SCREEN_H];              // 0-255 glow strength, worked out once
+
+void buildMenuGlow() {
+    for (int y = 0; y < SCREEN_H; y++) {
+        for (int x = 0; x < SCREEN_W; x++) {
+            float r = sqrtf((x - MENU_GLOW_X) * (x - MENU_GLOW_X) + (y - MENU_GLOW_Y) * (y - MENU_GLOW_Y));
+            float g = 1.0f - r / MENU_GLOW_R;
+            menuGlow[y * SCREEN_W + x] = g > 0 ? (uint8_t)(g * 255) : 0;
+        }
+    }
 }
 
-void drawMenuIcon(const MenuItem &item, int x, int y) {
-    // 40 x 40 box at (x, y). Simple shapes only.
+void renderMenuBackground(uint8_t ar, uint8_t ag, uint8_t ab) {
+    // The canvas stores pixels byte-swapped (that's how TFT_eSprite keeps them)
+    uint16_t *px = (uint16_t *)menuCanvas.getPointer();
+    const int glowR = ar * 45 / 100, glowG = ag * 45 / 100, glowB = ab * 45 / 100;
+    for (int y = 0; y < SCREEN_H; y++) {
+        // Base: very dark blue-grey, a touch lighter towards the bottom
+        int baseR = 12 + 10 * y / (SCREEN_H - 1);
+        int baseG = 12 + 10 * y / (SCREEN_H - 1);
+        int baseB = 18 + 16 * y / (SCREEN_H - 1);
+        for (int x = 0; x < SCREEN_W; x++) {
+            int r = baseR, g = baseG, b = baseB;
+            // Stripes: every 4th band of 5 px, tinted 12 % towards the accent colour
+            if (((x + y + menuStripeOffset) / 5) % 4 == 0) {
+                r += (ar - r) * 12 / 100;
+                g += (ag - g) * 12 / 100;
+                b += (ab - b) * 12 / 100;
+            }
+            // Glow behind the icon
+            int k = menuGlow[y * SCREEN_W + x];
+            if (k) {
+                r += (glowR - r) * k / 255;
+                g += (glowG - g) * k / 255;
+                b += (glowB - b) * k / 255;
+            }
+            uint16_t c = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+            px[y * SCREEN_W + x] = (c >> 8) | (c << 8);
+        }
+    }
+}
+
+void drawFourPointStar(TFT_eSPI &g, int cx, int cy, int r, uint16_t c) {
+    int w = std::max(2, r / 4);
+    g.fillTriangle(cx, cy - r, cx - w, cy, cx + w, cy, c);
+    g.fillTriangle(cx, cy + r, cx - w, cy, cx + w, cy, c);
+    g.fillTriangle(cx - r, cy, cx, cy - w, cx, cy + w, c);
+    g.fillTriangle(cx + r, cy, cx, cy - w, cx, cy + w, c);
+}
+
+void drawMenuIcon(TFT_eSPI &tft, const MenuItem &item, int x, int y) {
+    // 40 x 40 box at (x, y). Simple shapes only. (The parameter is named tft
+    // on purpose: it's the canvas or the screen, and the code reads the same.)
     uint16_t c = tft.color565(item.r, item.g, item.b);
     switch (item.id) {
         case MenuId::NationalDex:   // a book
@@ -877,7 +1211,7 @@ void drawMenuIcon(const MenuItem &item, int x, int y) {
         case MenuId::Quiz:          // a question mark in a circle
             tft.fillCircle(x + 20, y + 20, 17, c);
             tft.setTextDatum(MC_DATUM);
-            tft.setTextColor(TFT_BLACK, c);
+            tft.setTextColor(TFT_BLACK);
             tft.drawString("?", x + 20, y + 21, 4);
             break;
         case MenuId::OfTheDay:      // a sun
@@ -889,8 +1223,8 @@ void drawMenuIcon(const MenuItem &item, int x, int y) {
             }
             break;
         case MenuId::ShinyDex:      // sparkles
-            drawFourPointStar(x + 18, y + 22, 15, c);
-            drawFourPointStar(x + 32, y + 8, 6, TFT_WHITE);
+            drawFourPointStar(tft, x + 18, y + 22, 15, c);
+            drawFourPointStar(tft, x + 32, y + 8, 6, TFT_WHITE);
             break;
         case MenuId::Settings:      // a cog
             for (int a = 0; a < 8; a++) {
@@ -903,19 +1237,30 @@ void drawMenuIcon(const MenuItem &item, int x, int y) {
     }
 }
 
+// Shadowed text onto any target (screen or canvas).
+void shadowTextOn(TFT_eSPI &g, const char *text, int x, int y, int font, uint16_t colour, uint8_t datum) {
+    g.setTextDatum(datum);
+    g.setTextColor(TFT_BLACK);
+    g.drawString(text, x + 1, y + 1, font);
+    g.setTextColor(colour);
+    g.drawString(text, x, y, font);
+}
+
 void drawMenu() {
     const MenuItem &item = MENU[menuIndex];
-    tft.fillScreen(BG);
+    const bool useCanvas = menuCanvas.created();
+    TFT_eSPI &g = useCanvas ? (TFT_eSPI &)menuCanvas : tft;
 
-    drawMenuIcon(item, 6, 8);
+    if (useCanvas) renderMenuBackground(item.r, item.g, item.b);
+    else           tft.fillScreen(BG);
 
-    tft.setTextDatum(TL_DATUM);
-    tft.setTextColor(TFT_WHITE, BG);
+    drawMenuIcon(g, item, 6, 8);
+
     if (item.line2) {
-        tft.drawString(item.line1, 52, 8, 2);
-        tft.drawString(item.line2, 52, 24, 2);
+        shadowTextOn(g, item.line1, 52, 8, 2, TFT_WHITE, TL_DATUM);
+        shadowTextOn(g, item.line2, 52, 24, 2, TFT_WHITE, TL_DATUM);
     } else {
-        tft.drawString(item.line1, 52, 16, 2);
+        shadowTextOn(g, item.line1, 52, 16, 2, TFT_WHITE, TL_DATUM);
     }
 
     // A little status line under some items
@@ -925,32 +1270,61 @@ void drawMenu() {
     } else if (item.id == MenuId::OfTheDay && !wifiConfigured()) {
         copyText(status, sizeof(status), "needs Wi-Fi set up");
     }
-    if (status[0]) {
-        tft.setTextColor(TFT_DARKGREY, BG);
-        tft.drawString(status, 52, 42, 1);
-    }
+    if (status[0]) shadowTextOn(g, status, 52, 42, 1, TFT_LIGHTGREY, TL_DATUM);
 
     // Position dots
     for (int i = 0; i < MENU_COUNT; i++) {
         int cx = 56 + i * 10;
-        if (i == menuIndex) tft.fillCircle(cx, 56, 3, TFT_WHITE);
-        else                tft.drawCircle(cx, 56, 3, TFT_DARKGREY);
+        if (i == menuIndex) g.fillCircle(cx, 56, 3, TFT_WHITE);
+        else                g.drawCircle(cx, 56, 3, TFT_LIGHTGREY);
     }
 
-    drawHint("press: next    hold: open");
-    drawClockIcon();
+    shadowTextOn(g, "press: next    hold: open", SCREEN_W / 2, SCREEN_H - 1, 1, TFT_LIGHTGREY, BC_DATUM);
+    drawClockIcon(g, !useCanvas);
+
+    if (useCanvas) menuCanvas.pushSprite(0, 0);
     setLed(item.r, item.g, item.b);
     entryShiny = false;
 }
 
 // ---- Drawing: Pokémon screens ------------------------------------------------------
 void drawDex() {
-    tft.fillScreen(BG);
-    drawNumber(entry.id);
+    drawBackground();
+    drawNumber(entry.id, PANEL_X, numberColourFor(Screen::Dex));
     drawName(entry.name, 14);
     for (int i = 0; i < entry.typeCount; i++) drawTypeBadge(i, 38 + i * 21);
     setLedForType(entry.types[0]);
     drawSpriteArea();
+}
+
+// What sits behind the ticker and genus strips on the details page: the
+// page's background (the ticker's darkened so the text stays readable).
+uint16_t tickerBack[SCREEN_W * TICKER_H];
+uint16_t genusBack[PANEL_W * GENUS_H];
+
+uint16_t darken565(uint16_t c, int keepPercent) {
+    int r = ((c >> 11) & 0x1F) * keepPercent / 100;
+    int g = ((c >> 5) & 0x3F) * keepPercent / 100;
+    int b = (c & 0x1F) * keepPercent / 100;
+    return (r << 11) | (g << 5) | b;
+}
+
+void captureStripBackgrounds() {
+    const uint16_t *bg = currentBackground();
+    for (int y = 0; y < TICKER_H; y++)
+        for (int x = 0; x < SCREEN_W; x++)
+            tickerBack[y * SCREEN_W + x] = bg ? darken565(bg[(TICKER_Y + y) * SCREEN_W + x], 35) : BG;
+    for (int y = 0; y < GENUS_H; y++)
+        for (int x = 0; x < PANEL_W; x++)
+            genusBack[y * PANEL_W + x] = bg ? bg[(GENUS_Y + y) * SCREEN_W + PANEL_X + x] : BG;
+}
+
+// Copies a strip background into a sprite pixel by pixel (drawPixel takes
+// normal colour values, so there's no byte-order guesswork).
+void paintStrip(TFT_eSprite &strip, const uint16_t *back, int w, int h) {
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+            strip.drawPixel(x, y, back[y * w + x]);
 }
 
 void resetTicker() {
@@ -960,9 +1334,15 @@ void resetTicker() {
 }
 
 void drawTicker() {
-    ticker.fillSprite(BG);
-    ticker.setTextColor(TFT_LIGHTGREY, BG);
+    paintStrip(ticker, tickerBack, SCREEN_W, TICKER_H);
     ticker.setTextDatum(TL_DATUM);
+    if (currentBackground()) {
+        ticker.setTextColor(TFT_BLACK);
+        ticker.drawString(entry.flavor, tickerX + 1, 4, 1);
+        ticker.setTextColor(TFT_WHITE);
+    } else {
+        ticker.setTextColor(TFT_LIGHTGREY);
+    }
     ticker.drawString(entry.flavor, tickerX, 3, 1);
     ticker.pushSprite(0, TICKER_Y);
 }
@@ -976,9 +1356,13 @@ void resetGenus() {
 }
 
 void drawGenus() {
-    genusStrip.fillSprite(BG);
-    genusStrip.setTextColor(TFT_LIGHTGREY, BG);
+    paintStrip(genusStrip, genusBack, PANEL_W, GENUS_H);
     genusStrip.setTextDatum(TL_DATUM);
+    if (currentBackground()) {
+        genusStrip.setTextColor(TFT_BLACK);
+        genusStrip.drawString(entry.genus, -genusOffset + 1, 1, 1);
+    }
+    genusStrip.setTextColor(TFT_LIGHTGREY);
     genusStrip.drawString(entry.genus, -genusOffset, 0, 1);
     genusStrip.pushSprite(PANEL_X, GENUS_Y);
 }
@@ -996,21 +1380,31 @@ void updateGenus(uint32_t now) {
     drawGenus();
 }
 
+// Dex number colour that suits each page's background.
+uint16_t numberColourFor(Screen owner) {
+    switch (owner) {
+        case Screen::Dex:      return tft.color565(255, 220, 220);
+        case Screen::ShinyDex: return GOLD;
+        case Screen::Day:      return TFT_WHITE;
+        default:               return 0;   // drawNumber's default
+    }
+}
+
+// The details page sits on the same background as the page it came from.
 void drawDetails() {
-    tft.fillScreen(BG);
-    drawNumber(entry.id);
+    drawBackground();
+    captureStripBackgrounds();
+    drawNumber(entry.id, PANEL_X, numberColourFor(backgroundOwner()));
     if (entryShiny) drawShinyTag(PANEL_X + 34, 4);
     drawName(entry.name, 12);
     resetGenus();
     drawGenus();
 
     char line[24];
-    tft.setTextDatum(TL_DATUM);
-    tft.setTextColor(TFT_WHITE, BG);
     snprintf(line, sizeof(line), "%d.%d m", entry.heightDm / 10, entry.heightDm % 10);
-    tft.drawString(line, PANEL_X, 43, 1);
+    panelText(line, PANEL_X, 43, 1, TFT_WHITE, TL_DATUM);
     snprintf(line, sizeof(line), "%d.%d kg", entry.weightHg / 10, entry.weightHg % 10);
-    tft.drawString(line, PANEL_X, 53, 1);
+    panelText(line, PANEL_X, 53, 1, TFT_WHITE, TL_DATUM);
 
     setLedForType(entry.types[0]);
     drawSpriteArea();
@@ -1019,8 +1413,7 @@ void drawDetails() {
 }
 
 void drawQuiz() {
-    if (quizBg) tft.pushImage(0, 0, SCREEN_W, SCREEN_H, quizBg);
-    else        tft.fillScreen(BG);
+    drawBackground();
 
     if (quizRevealed) {
         char number[8];
@@ -1041,16 +1434,10 @@ void drawQuiz() {
 }
 
 void drawDay() {
-    tft.fillScreen(BG);
-    tft.setTextDatum(TL_DATUM);
-    if (entryShiny) {
-        tft.setTextColor(GOLD, BG);
-        tft.drawString("SHINY", PANEL_X, 4, 1);
-    } else {
-        tft.setTextColor(TFT_LIGHTGREY, BG);
-        tft.drawString("TODAY", PANEL_X, 4, 1);
-    }
-    drawNumber(entry.id, PANEL_X + 36);
+    drawBackground();
+    if (entryShiny) panelText("SHINY", PANEL_X, 4, 1, GOLD, TL_DATUM);
+    else            panelText("TODAY", PANEL_X, 4, 1, TFT_WHITE, TL_DATUM);
+    drawNumber(entry.id, PANEL_X + 36, TFT_WHITE);
     drawName(entry.name, 14);
     for (int i = 0; i < entry.typeCount; i++) drawTypeBadge(i, 38 + i * 21);
     setLedForType(entry.types[0]);
@@ -1058,72 +1445,89 @@ void drawDay() {
 }
 
 void drawShinyDex() {
-    tft.fillScreen(BG);
+    drawBackground();
     if (shinyCount == 0) {
-        tft.setTextDatum(MC_DATUM);
-        tft.setTextColor(TFT_WHITE, BG);
-        tft.drawString("No shinies yet", SCREEN_W / 2, 22, 2);
-        tft.setTextColor(TFT_LIGHTGREY, BG);
-        tft.drawString("Pokemon of the Day and", SCREEN_W / 2, 42, 1);
-        tft.drawString("Who's That? can be shiny", SCREEN_W / 2, 52, 1);
+        panelText("No shinies yet", SCREEN_W / 2, 22, 2, TFT_WHITE, MC_DATUM);
+        panelText("Pokemon of the Day and", SCREEN_W / 2, 42, 1, TFT_LIGHTGREY, MC_DATUM);
+        panelText("Who's That? can be shiny", SCREEN_W / 2, 52, 1, TFT_LIGHTGREY, MC_DATUM);
         drawHint("hold: home");
         setLed(0, 0, 0);
         return;
     }
 
     const ShinyRecord &rec = shinies[shinyIndex];
-    drawNumber(entry.id);
+    drawNumber(entry.id, PANEL_X, GOLD);
     char counter[12];
     snprintf(counter, sizeof(counter), "%d/%d", shinyIndex + 1, shinyCount);
-    tft.setTextDatum(TR_DATUM);
-    tft.setTextColor(GOLD, BG);
-    tft.drawString(counter, SCREEN_W - 2, 4, 1);
+    panelText(counter, SCREEN_W - 2, 4, 1, GOLD, TR_DATUM);
 
     drawName(entry.name, 14);
 
     char line[24];
-    tft.setTextDatum(TL_DATUM);
-    tft.setTextColor(TFT_DARKGREY, BG);
-    tft.drawString(rec.source == SOURCE_DAY ? "Found (daily)" : "Found (quiz)", PANEL_X, 34, 1);
+    panelText(rec.source == SOURCE_DAY ? "Found (daily)" : "Found (quiz)", PANEL_X, 34, 1, TFT_LIGHTGREY, TL_DATUM);
     formatDate(rec.firstDate, line, sizeof(line));
-    tft.setTextColor(TFT_WHITE, BG);
-    tft.drawString(line, PANEL_X, 44, 1);
+    panelText(line, PANEL_X, 44, 1, TFT_WHITE, TL_DATUM);
     if (rec.times > 1) {
         snprintf(line, sizeof(line), "seen %d times", rec.times);
-        tft.setTextColor(TFT_LIGHTGREY, BG);
-        tft.drawString(line, PANEL_X, 55, 1);
+        panelText(line, PANEL_X, 55, 1, TFT_LIGHTGREY, TL_DATUM);
     }
 
     setLedForType(entry.types[0]);
     drawSpriteArea();
 }
 
+// One settings row: "> Label ........ value". The selected row is bright with
+// a gold marker; a value you've changed but not saved yet shows in gold.
+void drawSettingsRow(int y, bool selected, const char *label, const char *value, bool changed) {
+    tft.setTextDatum(TL_DATUM);
+    if (selected) {
+        tft.setTextColor(GOLD, BG);
+        tft.drawString(">", 2, y, 1);
+    }
+    tft.setTextColor(selected ? TFT_WHITE : TFT_LIGHTGREY, BG);
+    tft.drawString(label, 10, y, 1);
+    tft.setTextDatum(TR_DATUM);
+    tft.setTextColor(changed ? GOLD : (selected ? TFT_WHITE : TFT_LIGHTGREY), BG);
+    tft.drawString(value, SCREEN_W - 4, y, 1);
+}
+
 void drawSettings() {
     tft.fillScreen(BG);
     tft.setTextDatum(TL_DATUM);
     tft.setTextColor(TFT_WHITE, BG);
-    tft.drawString("Settings", 4, 2, 2);
+    tft.drawString("Settings", 4, 1, 2);
+    tft.setTextDatum(TR_DATUM);
+    tft.setTextColor(TFT_DARKGREY, BG);
+    tft.drawString("hold: save", SCREEN_W - 4, 5, 1);
 
-    tft.setTextColor(TFT_LIGHTGREY, BG);
-    tft.drawString("Shiny odds", 4, 22, 1);
-
+    // Shiny odds
     char value[16];
     snprintf(value, sizeof(value), "1 in %u", (unsigned)ODDS[settingsOddsIndex].oneIn);
-    tft.setTextColor(settingsOddsIndex == oddsIndex ? TFT_WHITE : GOLD, BG);
-    tft.drawString(value, 4, 32, 2);
-    if (settingsOddsIndex == ODDS_DEFAULT) {
-        tft.setTextColor(TFT_DARKGREY, BG);
-        tft.drawString("(default)", 4 + tft.textWidth(value, 2) + 6, 37, 1);
+    drawSettingsRow(21, settingsRow == 0, "Shiny odds", value, settingsOddsIndex != oddsIndex);
+    tft.setTextDatum(TL_DATUM);
+    tft.setTextColor(TFT_DARKGREY, BG);
+    tft.drawString(ODDS[settingsOddsIndex].note, 10, 31, 1);
+
+    // LED
+    drawSettingsRow(43, settingsRow == 1, "LED", settingsLedOn ? "On" : "Off", settingsLedOn != ledOn);
+    tft.setTextDatum(TL_DATUM);
+    tft.setTextColor(TFT_DARKGREY, BG);
+    tft.drawString(settingsLedOn ? "shows the type colour" : "always off", 10, 53, 1);
+
+    // Status (update notice takes priority; the menu icon shows the clock too)
+    tft.setTextDatum(TL_DATUM);
+    if (updateAvailable) {
+        char line[32];
+        snprintf(line, sizeof(line), "Update: %d new Pokemon", latestSpeciesCount - packSpeciesCount);
+        tft.setTextColor(GOLD, BG);
+        tft.drawString(line, 4, 63, 1);
+    } else {
+        tft.setTextColor(clockStatusColour(), BG);
+        tft.drawString(clockStatusText(), 4, 63, 1);
     }
 
-    tft.setTextColor(TFT_LIGHTGREY, BG);
-    tft.drawString(ODDS[settingsOddsIndex].note, 4, 48, 1);
-
-    tft.setTextColor(clockStatusColour(), BG);
-    tft.drawString(clockStatusText(), 4, 60, 1);
-
-    drawHint("press: change    hold: save");
-    setLed(120, 160, 200);
+    drawHint("press: change   2x: next");
+    setLed(120, 160, 200);   // previews the LED setting
 }
 
 void redrawScreen() {
@@ -1139,12 +1543,26 @@ void redrawScreen() {
 }
 
 // ---- Navigation ----------------------------------------------------------------
+void saveDexPosition() {
+    if (!dexDirty) return;
+    prefs.putUShort("dexLast", (uint16_t)dexLastId);
+    dexDirty = false;
+}
+
 void showPokemon(int id, bool shiny = false) {
     if (!loadEntry(id, shiny)) {
         char path[32];
         snprintf(path, sizeof(path), "#%04d", id);
         showMessage("Missing entry", path);
         return;
+    }
+    // Browsing the National Dex? Remember where we are.
+    bool inNationalDex = dexMode == DexMode::National &&
+                         (screen == Screen::Dex || (screen == Screen::Details && detailsFrom == Screen::Dex));
+    if (inNationalDex && id != dexLastId) {
+        dexLastId = id;
+        dexDirty = true;
+        dexChangedAt = millis();
     }
     redrawScreen();
 }
@@ -1265,7 +1683,7 @@ void openMenuItem() {
         case MenuId::NationalDex:
             dexMode = DexMode::National;
             screen = Screen::Dex;
-            showPokemon(1);
+            showPokemon(dexLastId);   // carry on where you left off
             break;
         case MenuId::Random:
             dexMode = DexMode::Random;
@@ -1290,12 +1708,15 @@ void openMenuItem() {
         case MenuId::Settings:
             screen = Screen::Settings;
             settingsOddsIndex = oddsIndex;
+            settingsLedOn = ledOn;
+            settingsRow = 0;
             drawSettings();
             break;
     }
 }
 
 void goHome() {
+    saveDexPosition();
     screen = Screen::Menu;
     sprite.release();
     entryShiny = false;
@@ -1336,8 +1757,9 @@ void onPress() {
         case Screen::ShinyDex:
             stepShinyDex(+1);
             break;
-        case Screen::Settings:
-            settingsOddsIndex = (settingsOddsIndex + 1) % ODDS_COUNT;
+        case Screen::Settings:   // press changes the selected setting
+            if (settingsRow == 0) settingsOddsIndex = (settingsOddsIndex + 1) % ODDS_COUNT;
+            else                  settingsLedOn = !settingsLedOn;
             drawSettings();
             break;
     }
@@ -1364,8 +1786,8 @@ void onDoublePress() {
         case Screen::ShinyDex:
             stepShinyDex(-1);
             break;
-        case Screen::Settings:
-            settingsOddsIndex = (settingsOddsIndex + ODDS_COUNT - 1) % ODDS_COUNT;
+        case Screen::Settings:   // double press moves to the next setting
+            settingsRow = (settingsRow + 1) % SETTINGS_ROWS;
             drawSettings();
             break;
         case Screen::Quiz:
@@ -1393,6 +1815,7 @@ void buildHoldOptions() {
                 char label[20];
                 snprintf(label, sizeof(label), "Jump to Gen %s", GEN_NAME[nextGenStart(entry.id)]);
                 addHoldOption(Action::JumpGen, label);
+                if (entry.id != 1) addHoldOption(Action::First, "Back to #001");
             }
             addHoldOption(Action::Home, "Home");
             break;
@@ -1469,6 +1892,9 @@ void onHoldRelease() {
         case Action::JumpGen:
             showPokemon(GEN_START[nextGenStart(entry.id)]);
             break;
+        case Action::First:
+            showPokemon(1);
+            break;
         case Action::Back:
             screen = detailsFrom;
             redrawScreen();
@@ -1478,6 +1904,7 @@ void onHoldRelease() {
             break;
         case Action::Save:
             oddsIndex = settingsOddsIndex;
+            ledOn = settingsLedOn;
             saveSettings();
             showMessage("Saved");
             delay(700);
@@ -1516,6 +1943,8 @@ bool openDataPack() {
         return false;
     }
     pokemonCount = manifest["count"] | 0;
+    packSpeciesCount = manifest["species_count"] | 0;
+    if (dexLastId < 1 || dexLastId > pokemonCount) dexLastId = 1;
     Serial.printf("Data pack: %d Pokemon (%d animated, %d shiny)\n", pokemonCount,
                   (int)(manifest["animated"] | 0), (int)(manifest["shiny"] | 0));
     if (pokemonCount <= 0) {
@@ -1531,15 +1960,22 @@ void setup() {
     Serial.println("tdongle-pokedex");
 
     // Display
-    pinMode(PIN_TFT_BACKLIGHT, OUTPUT);
-    digitalWrite(PIN_TFT_BACKLIGHT, LOW);   // backlight on
+    // Backlight on PWM so it can dim. It's active-low: 0 = full brightness.
+    ledcSetup(BACKLIGHT_CHANNEL, 5000, 8);
+    ledcAttachPin(PIN_TFT_BACKLIGHT, BACKLIGHT_CHANNEL);
+    ledcWrite(BACKLIGHT_CHANNEL, 255 - BACKLIGHT_FULL);
     tft.init();
     tft.setRotation(1);                     // landscape, USB plug on the right
     tft.setSwapBytes(true);                 // image data is little-endian RGB565
     tft.fillScreen(BG);
     ticker.createSprite(SCREEN_W, TICKER_H);
     genusStrip.createSprite(PANEL_W, GENUS_H);
+    menuCanvas.createSprite(SCREEN_W, SCREEN_H);   // ends up in PSRAM
+    buildMenuGlow();
     buildQuizBackground();
+    buildDexBackground();
+    buildDayBackground();
+    buildShinyBackground();
 
     // LED
     pinMode(PIN_LED_DATA, OUTPUT);
@@ -1558,7 +1994,9 @@ void setup() {
     button.attachLongPressStop(onHoldRelease);
 
     // Get the date in the background while the menu is up
+    sntp_set_time_sync_notification_cb(onTimeSynced);
     startWifi();
+    lastActivityAt = millis();
 
     prefs.begin("pokedex", false);
     loadSettings();
@@ -1569,15 +2007,91 @@ void setup() {
     }
 }
 
+// ---- Sleep ------------------------------------------------------------------
+void setBacklight(uint8_t level) {
+    ledcWrite(BACKLIGHT_CHANNEL, 255 - level);   // active-low
+}
+
+void enterSleep(SleepState state) {
+    sleepState = state;
+    if (state == SleepState::Dim) {
+        setBacklight(BACKLIGHT_DIM);
+        setLed(ledBaseR, ledBaseG, ledBaseB);   // same colour, lower brightness
+        Serial.println("Sleep: dimmed");
+    } else {
+        setBacklight(0);
+        setLed(0, 0, 0);
+        saveDexPosition();
+        Serial.println("Sleep: screen off");
+    }
+}
+
+void wake() {
+    sleepState = SleepState::Awake;
+    setBacklight(BACKLIGHT_FULL);
+    redrawScreen();   // also puts the LED back
+    Serial.println("Sleep: awake");
+}
+
+// Returns true if the button should be ignored this time round (the press
+// that wakes the screen does nothing else).
+bool handleSleep(uint32_t now) {
+    bool pressed = digitalRead(PIN_BUTTON) == LOW;
+    if (pressed) lastActivityAt = now;
+
+    if (swallowPress) {
+        if (!pressed) {           // released: back to normal
+            swallowPress = false;
+            button.reset();
+        }
+        return true;
+    }
+    if (sleepState != SleepState::Awake) {
+        if (pressed) {
+            wake();
+            swallowPress = true;
+            return true;
+        }
+    } else if (!holdActive) {
+        uint32_t idle = now - lastActivityAt;
+        if (idle >= DIM_AFTER_MS) enterSleep(SleepState::Dim);
+    }
+    if (sleepState == SleepState::Dim && now - lastActivityAt >= OFF_AFTER_MS) enterSleep(SleepState::Off);
+    return false;
+}
+
 void loop() {
-    button.tick();
+    uint32_t loopStart = millis();
+    if (!handleSleep(loopStart)) button.tick();
     serviceWifi();
 
+    // Housekeeping that runs whatever's on screen
+    if (loopStart - resyncCheckedAt >= 60000) {
+        resyncCheckedAt = loopStart;
+        maybeResync();
+    }
+    if (dexDirty && loopStart - dexChangedAt >= DEX_SAVE_DELAY_MS) saveDexPosition();
+
+    if (sleepState == SleepState::Off) {
+        delay(20);
+        return;   // screen off: no drawing at all
+    }
+
     if (holdActive || screen == Screen::Menu || screen == Screen::Settings) {
-        // Keep the clock status up to date if it changes while we're looking
-        if (!holdActive && clockStatusColour() != clockIconDrawn) {
-            if (screen == Screen::Menu) drawClockIcon();
-            else { drawSettings(); clockIconDrawn = clockStatusColour(); }
+        if (!holdActive && screen == Screen::Menu) {
+            // Drift the stripes (this redraws the clock icon too)
+            uint32_t t = millis();
+            if (t - menuStripeMovedAt >= MENU_STRIPE_STEP_MS && menuCanvas.created()) {
+                menuStripeMovedAt = t;
+                menuStripeOffset = (menuStripeOffset + MENU_STRIPE_PERIOD - 1) % MENU_STRIPE_PERIOD;
+                drawMenu();
+            } else if (clockStatusColour() != clockIconDrawn || updateAvailable != updateDotDrawn) {
+                drawMenu();
+            }
+        } else if (!holdActive && (clockStatusColour() != clockIconDrawn || updateAvailable != updateDotDrawn)) {
+            drawSettings();   // Settings shows the clock status too
+            clockIconDrawn = clockStatusColour();
+            updateDotDrawn = updateAvailable;
         }
         delay(2);
         return;   // nothing animates on these (or while the hold bar is up)
@@ -1606,6 +2120,13 @@ void loop() {
                    ledBaseG + (215 - ledBaseG) * mix,
                    ledBaseB + (80 - ledBaseB) * mix);
         }
+    }
+
+    // National Dex / Random (and their details page): scroll the grid
+    if (backgroundOwner() == Screen::Dex && dexBg && now - dexGridMovedAt >= DEX_GRID_STEP_MS) {
+        dexGridMovedAt = now;
+        dexGridOffset = (dexGridOffset + 1) % DEX_GRID;
+        redrawSprite = true;
     }
 
     if (redrawSprite) drawSpriteArea();
