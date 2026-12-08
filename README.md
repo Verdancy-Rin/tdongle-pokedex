@@ -158,7 +158,7 @@ switch off. Any press wakes it (that press doesn't do anything else).
 
 ## Credits and licence
 
-- Code: © 2026 Verdancy-Rin, licensed under the
+- Code: © 2026 Verdancy, licensed under the
   [GNU General Public License v3.0 or later](LICENSE). If you share a modified
   version (including compiled firmware), share its source under the same
   licence. The licence covers this project's code only, not the Pokémon data
