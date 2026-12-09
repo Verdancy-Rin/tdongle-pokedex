@@ -8,7 +8,6 @@
   <a href="https://platformio.org"><img src="https://img.shields.io/badge/PlatformIO-Arduino-F5822A?logo=platformio&amp;logoColor=white" alt="PlatformIO"></a>
   <a href="https://github.com/PowerShell/PowerShell"><img src="https://img.shields.io/badge/PowerShell-7-5391FE?logo=powershell&amp;logoColor=white" alt="PowerShell"></a>
   <a href="https://pokeapi.co"><img src="https://img.shields.io/badge/data-Pok%C3%A9API-EF5350" alt="Data: PokéAPI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Verdancy-Rin/tdongle-pokedex" alt="License"></a>
 </p>
 
 <p align="center">
